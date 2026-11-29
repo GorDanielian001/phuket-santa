@@ -259,3 +259,56 @@ test("Telegram notification retries; only the configured recipient can act on a 
   assert.match(call.mock.calls.at(-1).arguments[1].text, /Заявка отклонена/);
   assert(store.available(date, "express").includes("16:00"));
 });
+
+test("one client may create three bookings an hour; retries and other clients are not limited", (t) => {
+  const store = setup(t);
+  const times = ["12:00", "13:00", "14:00", "15:00"];
+  const first = request(times[0]);
+  assert.equal(store.book(first, now, "client-a").outcome, "created");
+  assert.equal(store.book(request(times[1]), now, "client-a").outcome, "created");
+  assert.equal(store.book(request(times[2]), now, "client-a").outcome, "created");
+  assert.equal(store.book(request(times[3]), now, "client-a").outcome, "limited");
+  assert.equal(store.book(first, now + 1000, "client-a").outcome, "existing");
+  assert.equal(store.book(request(times[3]), now, "client-b").outcome, "created");
+  assert.equal(store.book(request("17:00"), now, null).outcome, "created");
+  assert.equal(store.book(request("18:00"), now + 60 * 60_000, "client-a").outcome, "created");
+});
+
+test("personal fields are erased after the retention period and client keys after a day", (t) => {
+  const store = setup(t);
+  const { receipt } = store.book(request(), now, "client-a");
+  assert.deepEqual(store.purge(now), { anonymized: 0, clients: 0 });
+  assert.deepEqual(store.purge(now + 25 * 60 * 60_000), { anonymized: 0, clients: 1 });
+  const visit = phuketTimestamp(date, "16:30");
+  assert.deepEqual(store.purge(visit + 183 * 24 * 60 * 60_000 + 1), { anonymized: 1, clients: 0 });
+  const kept = store.decide(receipt.id, "confirmed", now).booking;
+  assert.equal(kept.name, "");
+  assert.equal(kept.contact, "");
+  assert.equal(kept.address, "");
+  assert.equal(kept.notes, "");
+  assert.equal(kept.selection.date, date);
+  assert.equal(kept.selection.program, "khorovod");
+  assert.deepEqual(store.purge(visit + 200 * 24 * 60 * 60_000), { anonymized: 0, clients: 0 });
+});
+
+test("the API rejects the honeypot and answers 429 when one address books too often", async (t) => {
+  t.mock.method(Date, "now", () => now);
+  const api = createBookingApi(setup(t), null, undefined, undefined, (req) =>
+    req.headers.get("x-test-ip"),
+  );
+  const ip = { "X-Test-IP": "203.0.113.7" };
+  assert.equal(
+    (await api.handle(post("/api/bookings", { ...request(), website: "spam" }, ip))).status,
+    400,
+  );
+  for (const time of ["12:00", "13:00", "14:00"]) {
+    assert.equal((await api.handle(post("/api/bookings", request(time), ip))).status, 201);
+  }
+  const limited = await api.handle(post("/api/bookings", request("15:00"), ip));
+  assert.equal(limited.status, 429);
+  assert.equal((await limited.json()).code, "rate_limited");
+  const other = await api.handle(
+    post("/api/bookings", request("15:00"), { "X-Test-IP": "198.51.100.2" }),
+  );
+  assert.equal(other.status, 201);
+});

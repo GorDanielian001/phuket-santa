@@ -5,6 +5,7 @@ import {
   type BookingRequest,
 } from "./booking.ts";
 import type { AsyncBookingStore } from "./booking-store.server.ts";
+import { clientKey } from "./data-policy.ts";
 import { DISTRICTS, VENUE_LABELS, type KidsOption, type VenueId } from "./pricing.ts";
 import { isProgram, isSeasonDate, normalizeSlot } from "./schedule.ts";
 import type { createTelegram } from "./telegram.server.ts";
@@ -56,7 +57,9 @@ function validatedBooking(input: unknown): BookingRequest | null {
   if (!body || !selection || !extras) return null;
   const { date, time, program, kids, venue, district } = selection;
   const { gifts, photographer, letter } = extras;
-  const { name, contact, address, notes, requestId } = body;
+  const { name, contact, address, notes, requestId, website } = body;
+  // Honeypot: the field is invisible to people, so any value means an automated submission.
+  if (website !== undefined && (typeof website !== "string" || website.trim() !== "")) return null;
   if (
     typeof date !== "string" ||
     !isSeasonDate(date) ||
@@ -111,6 +114,8 @@ export function createBookingApi(
   telegram: ReturnType<typeof createTelegram> | null,
   siteOrigin?: string,
   defer?: (task: Promise<void>) => void,
+  /** The visitor's IP address as reported by the platform, used only for the booking limit. */
+  clientIp?: (request: Request) => string | null,
 ) {
   const configuredOrigin = siteOrigin ? new URL(siteOrigin).origin : null;
   const flush = () => {
@@ -155,7 +160,7 @@ export function createBookingApi(
         }
         const booking = validatedBooking(await readJson(request, 8_192));
         if (!booking) return json({ error: "Проверьте данные заявки." }, 400);
-        const result = await store.book(booking);
+        const result = await store.book(booking, Date.now(), await clientKey(clientIp?.(request)));
         switch (result.outcome) {
           case "created":
           case "existing":
@@ -170,6 +175,15 @@ export function createBookingApi(
                 error: "Выбранное время уже недоступно. Выберите другое.",
               },
               409,
+            );
+          case "limited":
+            return json(
+              {
+                code: "rate_limited",
+                error:
+                  "Слишком много заявок подряд. Напишите нам в WhatsApp или Telegram, и мы поможем с бронированием.",
+              },
+              429,
             );
           case "duplicate":
             return json({ error: "Заявка с этим номером запроса уже существует." }, 409);

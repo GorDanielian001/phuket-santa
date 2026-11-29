@@ -1,5 +1,13 @@
 import type { BookingRequest } from "./booking.ts";
 import type { AsyncBookingStore, BookingStatus } from "./booking-store.server.ts";
+import {
+  ANONYMIZE_PAYLOAD,
+  BOOKINGS_PER_CLIENT_PER_HOUR,
+  CLIENT_TABLE_SQL,
+  clientLogCutoff,
+  rateWindowStart,
+  retentionCutoff,
+} from "./data-policy.ts";
 import { calculate } from "./pricing.ts";
 import {
   dayRange,
@@ -33,6 +41,20 @@ const currentStatus = (row: Row, now: number): BookingStatus =>
 const receipt = (row: Row) => ({ id: row.id, total: row.total, holdUntil: row.hold_until });
 const booking = (row: Row) => JSON.parse(row.payload) as Omit<BookingRequest, "requestId">;
 
+// The client table arrived after the first migration, so each isolate creates it once if needed.
+const schemaReady = new WeakMap<BookingDatabase, Promise<void>>();
+function ensureSchema(db: BookingDatabase) {
+  let ready = schemaReady.get(db);
+  if (!ready) {
+    ready = (async () => {
+      for (const sql of CLIENT_TABLE_SQL) await db.prepare(sql).bind().run();
+    })();
+    ready.catch(() => schemaReady.delete(db));
+    schemaReady.set(db, ready);
+  }
+  return ready;
+}
+
 export function openD1BookingStore(db: BookingDatabase): AsyncBookingStore {
   async function busy(range: { start: number; end: number }, now: number) {
     const { results } = await db
@@ -51,7 +73,7 @@ export function openD1BookingStore(db: BookingDatabase): AsyncBookingStore {
     async calendar(program, now = Date.now()) {
       return freeDays(program, await busy(seasonRange(), now), now);
     },
-    async book(request, now = Date.now()) {
+    async book(request, now = Date.now(), client = null) {
       const { requestId, selection, name, contact, address, notes } = request;
       const { date, time, program } = selection;
       if (!date || !time || !program || !offeredTimes(date, program).includes(time)) {
@@ -60,13 +82,17 @@ export function openD1BookingStore(db: BookingDatabase): AsyncBookingStore {
       const { start, end } = programInterval(date, time, program);
       const payload = JSON.stringify({ selection, name, contact, address, notes });
       const holdUntil = Math.min(start, now + 30 * 60_000);
-      // The overlap check and insert are one SQL write. The trigger adds the outbox row in that write.
+      await ensureSchema(db);
+      // The overlap check, the per-client limit and the insert are one SQL write.
+      // The trigger adds the outbox row in that write.
       const created = await db
         .prepare(
           `
         INSERT INTO bookings (request_id, payload, start_at, end_at, total, hold_until)
         SELECT ?, ?, ?, ?, ?, ? WHERE ? >= ? AND NOT EXISTS (
           SELECT 1 FROM bookings WHERE start_at < ? AND end_at > ? AND ${active}
+        ) AND (
+          ? IS NULL OR (SELECT COUNT(*) FROM booking_clients WHERE client = ? AND created_at > ?) < ?
         )
         ON CONFLICT(request_id) DO NOTHING
         RETURNING id, total, hold_until
@@ -84,14 +110,39 @@ export function openD1BookingStore(db: BookingDatabase): AsyncBookingStore {
           end,
           start,
           now,
+          client,
+          client,
+          rateWindowStart(now),
+          BOOKINGS_PER_CLIENT_PER_HOUR,
         )
         .first<Row>();
-      if (created) return { outcome: "created", receipt: receipt(created) };
+      if (created) {
+        if (client) {
+          await db
+            .prepare(
+              "INSERT INTO booking_clients (booking_id, client, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(created.id, client, now)
+            .run();
+        }
+        return { outcome: "created", receipt: receipt(created) };
+      }
       const previous = await db
         .prepare("SELECT * FROM bookings WHERE request_id = ?")
         .bind(requestId)
         .first<Row>();
-      if (!previous) return { outcome: "unavailable" };
+      if (!previous) {
+        if (client) {
+          const recent = await db
+            .prepare(
+              "SELECT COUNT(*) AS count FROM booking_clients WHERE client = ? AND created_at > ?",
+            )
+            .bind(client, rateWindowStart(now))
+            .first<{ count: number }>();
+          if ((recent?.count ?? 0) >= BOOKINGS_PER_CLIENT_PER_HOUR) return { outcome: "limited" };
+        }
+        return { outcome: "unavailable" };
+      }
       if (previous.payload !== payload) return { outcome: "duplicate" };
       const status = currentStatus(previous, now);
       if (status === "expired" || status === "rejected") return { outcome: status };
@@ -170,6 +221,21 @@ export function openD1BookingStore(db: BookingDatabase): AsyncBookingStore {
         )
         .bind(nextAttempt, id, lease)
         .run();
+    },
+    async purge(now = Date.now()) {
+      await ensureSchema(db);
+      const anonymized = await db
+        .prepare(
+          `UPDATE bookings SET payload = ${ANONYMIZE_PAYLOAD}
+           WHERE end_at < ? AND json_extract(payload, '$.contact') <> '' RETURNING id`,
+        )
+        .bind(retentionCutoff(now))
+        .all<{ id: number }>();
+      const clients = await db
+        .prepare("DELETE FROM booking_clients WHERE created_at < ? RETURNING booking_id")
+        .bind(clientLogCutoff(now))
+        .all<{ booking_id: number }>();
+      return { anonymized: anonymized.results.length, clients: clients.results.length };
     },
   };
 }
