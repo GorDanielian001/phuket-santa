@@ -11,7 +11,7 @@ export const CONTACTS = [
     href: `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(WHATSAPP_TEXT)}`,
   },
   { id: "telegram", label: "Telegram", href: "https://t.me/skazka_phuket" },
-  { id: "instagram", label: "Instagram", href: "https://www.instagram.com/skazka_na_phulete/" },
+  { id: "instagram", label: "Instagram", href: "https://www.instagram.com/skazka_na_phukete/" },
 ] as const;
 
 export type ContactId = (typeof CONTACTS)[number]["id"];
