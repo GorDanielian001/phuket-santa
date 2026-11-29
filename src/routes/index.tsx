@@ -3,7 +3,9 @@ import { createFileRoute } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { Particles, Bokeh } from "@/components/magic/Particles";
 import { Garland } from "@/components/magic/Garland";
-import { Countdown } from "@/components/magic/Countdown";
+import { SiteHeader } from "@/components/magic/SiteHeader";
+import { ContactLinks } from "@/components/magic/ContactLinks";
+import { BRAND } from "@/lib/contacts";
 import { Hero } from "@/components/magic/Hero";
 import { Calculator } from "@/components/magic/Calculator";
 import { GoldenTicket, MobileBar } from "@/components/magic/Ticket";
@@ -84,9 +86,7 @@ function Page() {
 
       <div className="relative z-10">
         <Garland />
-        <div className="px-4 pt-2">
-          <Countdown />
-        </div>
+        <SiteHeader />
 
         <Hero />
 
@@ -116,9 +116,10 @@ function Page() {
 
         <footer className="mx-auto flex max-w-6xl flex-col items-center gap-2 border-t border-gold/10 px-4 py-12 text-center text-sm text-muted-foreground">
           <img src="/favicon.svg" alt="" width={56} height={56} className="mb-1 h-14 w-14" />
-          <p className="font-display text-2xl font-semibold text-gold">Волшебники Пхукета</p>
+          <p className="font-display text-2xl font-semibold text-gold">{BRAND}</p>
           <p className="font-display text-lg text-gold-soft">С Новым 2027 годом!</p>
           <p className="mt-2">Банг Тао · Камала · Патонг · Ката · Раваи и весь остров</p>
+          <ContactLinks className="mt-4" />
         </footer>
       </div>
 
