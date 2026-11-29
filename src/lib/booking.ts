@@ -26,4 +26,6 @@ export interface BookingRequest {
   address: string;
   notes: string;
   requestId: string;
+  /** Hidden from people; bots that fill every field put something here. */
+  website?: string;
 }

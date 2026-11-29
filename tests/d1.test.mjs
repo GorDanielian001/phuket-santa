@@ -91,3 +91,63 @@ test("D1 SQL atomically reserves slots, expires holds, and leases notifications"
     "confirmed",
   );
 });
+
+test("D1 limits bookings per client and erases personal fields after the retention period", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../migrations/0001_bookings.sql", import.meta.url), "utf8"));
+  const store = openD1BookingStore({
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      const bound = (...args) => ({
+        async first() {
+          return statement.get(...args) ?? null;
+        },
+        async all() {
+          return { results: statement.all(...args) };
+        },
+        async run() {
+          return statement.run(...args);
+        },
+      });
+      return { bind: bound };
+    },
+  });
+  const date = "2026-12-29";
+  const now = phuketTimestamp("2026-12-28", "10:00");
+  const make = (time) => ({
+    name: "Анна",
+    contact: "@example",
+    address: "Камала",
+    notes: "Детям 5 и 7",
+    requestId: randomUUID(),
+    selection: {
+      date,
+      time,
+      program: "express",
+      kids: 2,
+      venue: "villa",
+      district: "kamala",
+      extras: { gifts: false, photographer: false, letter: false },
+    },
+  });
+  const first = make("12:00");
+  assert.equal((await store.book(first, now, "client-a")).outcome, "created");
+  assert.equal((await store.book(make("13:00"), now, "client-a")).outcome, "created");
+  assert.equal((await store.book(make("14:00"), now, "client-a")).outcome, "created");
+  assert.equal((await store.book(make("15:00"), now, "client-a")).outcome, "limited");
+  assert.equal((await store.book(first, now, "client-a")).outcome, "existing");
+  assert.equal((await store.book(make("15:00"), now, "client-b")).outcome, "created");
+  assert.equal((await store.book(make("12:00"), now, "client-c")).outcome, "unavailable");
+
+  assert.deepEqual(await store.purge(now + 25 * 60 * 60_000), { anonymized: 0, clients: 4 });
+  const late = phuketTimestamp(date, "16:00") + 183 * 24 * 60 * 60_000;
+  assert.deepEqual(await store.purge(late), { anonymized: 4, clients: 0 });
+  const row = db.prepare("SELECT payload FROM bookings LIMIT 1").get();
+  const payload = JSON.parse(row.payload);
+  assert.deepEqual(
+    [payload.name, payload.contact, payload.address, payload.notes],
+    ["", "", "", ""],
+  );
+  assert.equal(payload.selection.time, "12:00");
+});

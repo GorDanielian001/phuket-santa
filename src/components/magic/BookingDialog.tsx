@@ -38,6 +38,7 @@ export function BookingDialog({
   const [contact, setContact] = useState("");
   const [address, setAddress] = useState("");
   const [notes, setNotes] = useState("");
+  const [website, setWebsite] = useState("");
   const [errors, setErrors] = useState<{
     name?: string;
     contact?: string;
@@ -67,6 +68,7 @@ export function BookingDialog({
       contact: contact.trim(),
       address: address.trim(),
       notes: notes.trim(),
+      website,
     };
     const body = JSON.stringify(payload);
     const sendError = "Не удалось получить ответ. Повторите отправку, чтобы проверить заявку.";
@@ -122,6 +124,7 @@ export function BookingDialog({
       setContact("");
       setAddress("");
       setNotes("");
+      setWebsite("");
       requestKey.current = null;
     }
   };
@@ -140,6 +143,22 @@ export function BookingDialog({
                 после праздника
               </DialogDescription>
             </DialogHeader>
+            {/* Honeypot: invisible to people and screen readers; bots that fill every field get rejected. */}
+            <div
+              aria-hidden
+              className="absolute -left-[10000px] top-auto h-px w-px overflow-hidden"
+            >
+              <label htmlFor="b-website">Ваш сайт</label>
+              <input
+                id="b-website"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={website}
+                onChange={(e) => setWebsite(e.target.value)}
+              />
+            </div>
             <fieldset className="mt-6 space-y-4" disabled={sending}>
               <div className="space-y-2">
                 <Label htmlFor="b-name">Ваше имя</Label>

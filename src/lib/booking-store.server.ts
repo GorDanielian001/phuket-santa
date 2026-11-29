@@ -14,6 +14,14 @@ import {
   type BusyInterval,
 } from "./schedule.ts";
 import type { BookingReceipt, BookingRequest } from "./booking.ts";
+import {
+  ANONYMIZE_PAYLOAD,
+  BOOKINGS_PER_CLIENT_PER_HOUR,
+  CLIENT_TABLE_SQL,
+  clientLogCutoff,
+  rateWindowStart,
+  retentionCutoff,
+} from "./data-policy.ts";
 
 export type BookingStatus = "pending" | "confirmed" | "rejected" | "expired";
 type StoredBooking = {
@@ -67,6 +75,7 @@ export function openBookingStore(filename: string) {
       sent_at INTEGER
     );
   `);
+  for (const sql of CLIENT_TABLE_SQL) db.exec(sql);
   const active = "(status = 'confirmed' OR (status = 'pending' AND hold_until > ?))";
   const overlap = db.prepare(`
     SELECT 1 FROM bookings WHERE start_at < ? AND end_at > ? AND ${active} LIMIT 1
@@ -74,6 +83,17 @@ export function openBookingStore(filename: string) {
   const busyBetween = db.prepare(`
     SELECT start_at, end_at FROM bookings WHERE start_at < ? AND end_at > ? AND ${active}
   `);
+  const recentByClient = db.prepare(
+    "SELECT COUNT(*) AS count FROM booking_clients WHERE client = ? AND created_at > ?",
+  );
+  const rememberClient = db.prepare(
+    "INSERT INTO booking_clients (booking_id, client, created_at) VALUES (?, ?, ?)",
+  );
+  const anonymize = db.prepare(`
+    UPDATE bookings SET payload = ${ANONYMIZE_PAYLOAD}
+    WHERE end_at < ? AND json_extract(payload, '$.contact') <> ''
+  `);
+  const forgetClients = db.prepare("DELETE FROM booking_clients WHERE created_at < ?");
   const byRequest = db.prepare("SELECT * FROM bookings WHERE request_id = ?");
   const byId = db.prepare("SELECT * FROM bookings WHERE id = ?");
   const insert = db.prepare(`
@@ -126,7 +146,7 @@ export function openBookingStore(filename: string) {
       const busy = busyBetween.all(range.end, range.start, now) as BusyInterval[];
       return freeDays(program, busy, now);
     },
-    book(request: BookingRequest, now = Date.now()) {
+    book(request: BookingRequest, now = Date.now(), client: string | null = null) {
       const { selection, name, contact, address, notes, requestId } = request;
       const { date, time, program } = selection;
       if (!date || !time || !program || !offeredTimes(date, program).includes(time)) {
@@ -143,6 +163,10 @@ export function openBookingStore(filename: string) {
           if (status === "expired" || status === "rejected") return { outcome: status } as const;
           return { outcome: "existing", receipt: receipt(previous) } as const;
         }
+        if (client) {
+          const { count } = recentByClient.get(client, rateWindowStart(now)) as { count: number };
+          if (count >= BOOKINGS_PER_CLIENT_PER_HOUR) return { outcome: "limited" } as const;
+        }
         if (!isBookableStart(start, now) || overlap.get(end, start, now))
           return { outcome: "unavailable" } as const;
         const total = calculate(selection).total;
@@ -151,6 +175,7 @@ export function openBookingStore(filename: string) {
           insert.run(requestId, hash, payload, start, end, total, holdUntil).lastInsertRowid,
         );
         queue.run(id, now);
+        if (client) rememberClient.run(id, client, now);
         return { outcome: "created", receipt: { id, total, holdUntil } } as const;
       });
     },
@@ -195,6 +220,13 @@ export function openBookingStore(filename: string) {
     },
     reschedule(id: number, lease: string, nextAttempt: number) {
       retry.run(nextAttempt, id, lease);
+    },
+    /** Erases personal fields of old bookings and forgets old client keys. */
+    purge(now = Date.now()) {
+      return transaction(() => ({
+        anonymized: Number(anonymize.run(retentionCutoff(now)).changes),
+        clients: Number(forgetClients.run(clientLogCutoff(now)).changes),
+      }));
     },
   };
 }
